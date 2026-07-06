@@ -1,125 +1,132 @@
-# Fixing USB-C controller "flashing / won't connect" on Alldocube iPlay 60 mini Pro (Helio G99 / MT6789)
+# Fix: USB-C controller won't connect on Alldocube iPlay 60 mini Pro
 
-**TL;DR** — A USB-C game controller (GameSir G8 Galileo) that flashes white→green and never connects unless you feed it external "passthrough" power is **not** a broken controller. On this tablet it's a firmware bug: the tablet's **AW35615 USB Type-C port controller runs a USB-PD *source* negotiation** against a controller that speaks no PD, fails to form a contract, **hard-resets and drops VBUS about once a second**, so the controller reboots forever and never enumerates.
+Got a **GameSir G8 Galileo** (or similar USB-C controller) that just **flashes white↔green and never connects** unless you feed power into the controller's passthrough port? On the **Alldocube iPlay 60 mini Pro** (Helio G99 / MT6789) that's a firmware bug, not a broken controller — and it's fixable.
 
-The fix is two small **binary patches to the `vendor_boot` image**. The important one flips a single device-tree property that disables the tablet's PD *source* advertising, so the port stays a plain Type-C 5 V source and the controller enumerates and holds. Result: **the controller works untethered, reliably, every time.**
+**The fix is changing one byte** in the tablet's `vendor_boot` partition. After it, the controller connects **untethered, every time.**
 
-> Charging is unaffected (it uses a separate sink PDO). "Charge while playing" through the controller's passthrough is a *different* problem and is **not solvable** on this class of tablet — see [the FAQ](#charge-while-playing-not-possible-on-this-tablet).
+- ✅ Fixes: controller connects reliably with no external power
+- ✅ Does **not** affect normal charging
+- ❌ Does **not** enable "charge while playing" through the controller — that's impossible on this tablet ([why](#faq))
 
----
-
-## Device / firmware this was verified on
-
-| | |
-|---|---|
-| Tablet | Alldocube iPlay 60 mini Pro (model **T812**) |
-| SoC | MediaTek Helio G99 (**mt6789** / mt8781) |
-| OS | Android 14 (verified on a TrebleDroid GSI; the **kernel/vendor is stock Alldocube**) |
-| Kernel | `5.10.198-android12-9` (GKI), modules **unsigned** (`CONFIG_MODULE_SIG` not set) |
-| Type-C PC | **Awinic AW35615** TCPC @ i2c `1101a000:0x22` |
-| Charger IC | Unisemipower **UPM6920** @ i2c `11017000:0x6a` |
-| Controller | GameSir G8 Galileo (USB VID:PID `3537:0108`), plain USB HID (no USB-PD) |
-
-> ⚠️ **The byte offsets below are specific to this exact firmware build.** On any other build/device they *will* differ. Do not blindly apply offsets — verify by disassembly/FDT parse as shown. This is a reverse-engineering writeup, not a one-click flashable.
+> **What causes it:** with a non-PD controller attached, the tablet's Type-C chip keeps trying to run a USB Power-Delivery negotiation, fails, and cuts power to the controller about once a second, so it reboots forever. The fix tells the tablet to stop doing that and just supply plain 5 V. [Full technical writeup →](docs/analysis.md)
 
 ---
 
-## Symptom
+## ⚠️ Read this first
 
-- Controller plugged into the tablet with **no external power** → GameSir logo LED **flashes white↔green** ~1 Hz, "M" LED blinks, controller never registers. Works maybe 5 % of the time.
-- Plug a charger into the controller's **passthrough** port → controller connects fine.
-- The controller itself is healthy (a phone reads it normally).
+- This flashes a system partition. It **requires unlocking the bootloader, which ERASES everything on the tablet.** Back up your data first.
+- Your tablet must be an **Alldocube iPlay 60 mini Pro (model T812)**. Don't run this on any other device.
+- You do this at your own risk. It's low-risk *as procedures go* (one byte, one partition, fully reversible with a backup), but a wrong step on the wrong device can brick it.
+- You do **not** need root/Magisk. You **do** need to unlock the bootloader.
 
-## Root cause
+---
 
-With the controller attached and no passthrough power, the tablet is the USB **host** and **sources 5 V VBUS**. Kernel log (`dmesg`) during the flashing shows a ~1 s loop:
+## Part A — Simple instructions (for a person)
 
+**You'll need:** a Windows/Mac/Linux computer, a USB-C cable, and about 30 minutes.
+
+### 1. Install the tools on your computer
+Download **Android platform-tools** (gives you `adb` and `fastboot`): https://developer.android.com/tools/releases/platform-tools — unzip it somewhere you can find.
+
+### 2. Turn on Developer options on the tablet
+Settings → About tablet → tap **Build number** 7 times. Then Settings → System → **Developer options** and enable **OEM unlocking** and **USB debugging**.
+
+### 3. Unlock the bootloader — ⚠️ THIS WIPES THE TABLET
+Back up anything you care about first. Then, with the tablet plugged into the computer, open a terminal in the platform-tools folder and run:
 ```
-[AW35615] platform_set_pps_voltage: enable vbus     → PolicyState 6→7→8→10
-[AW35615] handle_core_event: PD_NO_CONTRACT=0x9, PE_ST=10
-[AW35615] platform_set_pps_voltage: disable vbus    → source vbus = 0mv
-[MUSB] musb_root_disconnect: host disconnect
-... repeats ...
+adb reboot bootloader
+fastboot flashing unlock
 ```
+Follow the on-screen prompt on the tablet (Volume keys to select **Unlock / Yes**, Power to confirm). The tablet wipes and reboots. Redo step 2 (Developer options) after it restarts.
 
-The AW35615 brings VBUS up, runs a **PD source policy engine** trying to negotiate a power contract, the controller (a non-PD device) never answers, the engine declares `PD_NO_CONTRACT`, **hard-resets and cuts VBUS**, then Type-C re-attaches and retries. The controller's MCU never gets stable 5 V long enough to boot and enumerate. External passthrough power sidesteps this by flipping the tablet into Accessory-Charger-Adapter (sink) mode, so the broken source-PD path never runs.
+### 4. Get the tablet's `vendor_boot.img`
+Download the official Alldocube firmware for the iPlay 60 mini Pro (from Alldocube's support/download page or a reputable mirror). Unzip it; inside is a file named **`vendor_boot.img`** (sometimes `vendor_boot-verified.img`). Copy it into your platform-tools folder.
 
-Confirming the partner speaks no PD:
-
+### 5. Patch it (one byte)
+Make sure you have **Python 3** installed. Download **`tools/patch_dtb.py`** from this repo into the same folder, then run:
 ```
-/sys/class/typec/port0/port0-partner/supports_usb_power_delivery = no
-/sys/class/typec/port0/power_operation_mode                       = 1.5A
-# caps_info: remote_src_cap / remote_snk_cap are EMPTY
+python3 patch_dtb.py vendor_boot.img vendor_boot.patched.img
 ```
+It prints `found aw35615,src_pdo_size … -> patched to 0x00000000`. That's it.
 
-A correct Type-C source should just keep 5 V up when the partner isn't PD-capable. This driver tears VBUS down instead — that's the bug.
-
-## The fix (two patches to `vendor_boot`)
-
-### Patch 1 (the cure): disable PD *source* advertising via device tree
-
-In the `vendor_boot` device tree, node `/soc/i2c@1101a000/aw35615@22`, set:
-
+### 6. Flash it
 ```
-aw35615,src_pdo_size : 0x00000001  →  0x00000000
+adb reboot bootloader
+fastboot flash vendor_boot vendor_boot.patched.img
+fastboot reboot
 ```
+> If `fastboot flash vendor_boot` says the partition isn't found, reboot to **fastbootd** instead: `fastboot reboot fastboot`, then run the `fastboot flash` line again.
 
-With **0** source PDOs, the tablet never sends `Source_Capabilities`, never runs the source-PD engine, and stays a plain Type-C 5 V source (Rp). VBUS holds steady, the controller enumerates and latches. Because this only touches the **source** PDO list, the **sink** PDO (`snk_pdo_size`, used for charging) is untouched — **charging is unaffected**.
+### 7. Test
+Plug in the controller with **no** charger. The logo should go **solid green** and stay. Unplug/replug a few times — it should connect every time. Done. 🎉
 
-### Patch 2 (helper): raise the OTG boost current ceiling
+**To undo everything:** `fastboot flash vendor_boot vendor_boot.img` (the original, unpatched file). Nothing else was changed.
 
-In `upm6920-charger.ko`, function `upm6920_set_boost_ilmt`, the framework requests 1.5 A of OTG boost but the driver's threshold ladder rounds it **down** to register code 3 = a **1.4 A** ceiling. That marginal ceiling lets the controller's cold-start inrush sag VBUS. Bump the register code:
+<details>
+<summary><b>Optional: extra inrush headroom (advanced, needs repacking)</b></summary>
 
+The reference device also carries a second one-byte patch that raises the controller's power ceiling (1.4 A → 2.15 A) for a cleaner cold-start. The device-tree patch above is the actual cure and is enough on its own; this is belt-and-suspenders. It lives *inside* the compressed ramdisk, so it needs an unpack/repack — see **[`apply.sh`](apply.sh)** and **[`tools/patch_ko.py`](tools/patch_ko.py)**, which do both patches with round-trip verification. Only bother if the simple fix ever misses the very first plug.
+</details>
+
+---
+
+## Part B — For an AI assistant doing this on the user's behalf
+
+If you're an LLM/agent (e.g. Claude Code with a PC shell + `adb`/`fastboot`), here is a precise, decision-gated procedure. **Assume the user has NOT rooted and may not have unlocked.** Do not skip the confirmation gates — unlocking wipes the device.
+
+### Preconditions to establish
+1. Confirm the device model is **Alldocube iPlay 60 mini Pro (T812)**: `adb shell getprop ro.product.model` (expect `T812`) and `getprop ro.product.board`/`ro.hardware` (MT6789). **If it doesn't match, STOP** — offsets and the whole fix are device-specific.
+2. Confirm bootloader unlock state: `adb reboot bootloader` then `fastboot getvar unlocked` (expect `yes`). If `no`, you must guide the user through unlocking — **this erases all user data; get explicit, informed consent and have them back up first.** Unlock: `fastboot flashing unlock` (the user must physically confirm on-device).
+
+### Obtain the stock `vendor_boot.img`
+- **Preferred (no root):** have the user download the official T812 firmware package and point you at the extracted `vendor_boot.img`. Use the build that matches what's installed.
+- **If the device happens to be rooted:** dump the live one instead: `adb shell su -c 'dd if=/dev/block/by-name/vendor_boot$(getprop ro.boot.slot_suffix) of=/data/local/tmp/vb.img'` then `adb pull`. This guarantees a build match.
+- **Always** keep a byte-exact copy as the rollback image and record its SHA-256.
+
+### Apply the fix (device-tree patch — the cure)
+The target lives in the **uncompressed** dtb section, so patch the raw image directly (no unpack needed):
 ```
-mov w20, #3   (bytes 74 00 80 52)  →  mov w20, #6   (bytes d4 00 80 52)   # 1.4A → 2.15A
+python3 tools/patch_dtb.py vendor_boot.img vendor_boot.patched.img
 ```
+`patch_dtb.py` walks the FDT, finds property **`aw35615,src_pdo_size`** under node `/soc/i2c@…/aw35615@22`, asserts its value is `0x00000001`, and sets it to `0x00000000`. It refuses to run if the value isn't 1 (guards against wrong/again-patched images). Verify: the output must be exactly **one byte different** and the **same size** as the input (`cmp -l` → 1 line; sizes equal).
 
-This alone only improves the odds (VBUS survives inrush → controller boots faster and sometimes wins the enumeration race). **Patch 1 is what makes it reliable**; Patch 2 is belt-and-suspenders and keeps VBUS clean during boot.
+> Optional second patch (`tools/patch_ko.py`, boost ILIM 1.4 A→2.15 A) lives inside the gzip ramdisk and requires unpack/repack; `apply.sh` automates both with verification. It is **not** required — apply only if the user reports the first plug occasionally misses.
 
-See [`docs/analysis.md`](docs/analysis.md) for the full disassembly of both functions and how the offsets were derived.
-
-## Applying it
-
-Prerequisites: **unlocked bootloader**, root (Magisk — includes `magiskboot`), and a way to run `adb`. **Back up first** and keep `fastboot` recovery ready. See [`apply.sh`](apply.sh) for a guided, verification-gated script. Outline:
-
-1. Dump `vendor_boot` (current slot): `dd if=/dev/block/by-name/vendor_boot_a of=vendor_boot.img` — **save an untouched copy as your restore image.**
-2. `magiskboot unpack vendor_boot.img` → gives `dtb` + `vendor_ramdisk/ramdisk.cpio`.
-3. **Patch 1:** parse the FDT, find `aw35615,src_pdo_size`, flip its `u32` value `1→0` (see [`tools/patch_dtb.py`](tools/patch_dtb.py)).
-4. **Patch 2:** extract `lib/modules/upm6920-charger.ko` from the cpio, find `mov w20,#3` in `upm6920_set_boost_ilmt` (`74 00 80 52`), change to `d4 00 80 52`, put it back (`magiskboot cpio ramdisk.cpio "add …"`).
-5. `magiskboot repack vendor_boot.img` → patched image.
-6. **Round-trip verify:** re-unpack the patched image and confirm both changes survived.
-7. Flash: `dd if=vendor_boot.PATCHED.img of=/dev/block/by-name/vendor_boot_a`, `sync`, verify readback SHA-256, reboot.
-
-## Verifying it worked
-
-After reboot, with the controller connected and **no** passthrough power:
-
+### Flash and verify
 ```
-# source caps now empty (no source-PD):
-cat /sys/class/tcpc/type_c_port0/caps_info      # local_src_cap has no entries
-# no teardown loop in the log:
-dmesg | grep -iE "PD_NO_CONTRACT|source vbus"    # silent
-# controller enumerated and holding:
-lsusb | grep 3537                                # Bus ... ID 3537:0108
-cat /proc/bus/input/devices | grep -i gamesir    # GameSir-G8 present
+adb reboot bootloader
+fastboot flash vendor_boot vendor_boot.patched.img     # if "partition not found": fastboot reboot fastboot, retry
+fastboot reboot
 ```
+If the device is rooted you may instead `dd` the patched image to `/dev/block/by-name/vendor_boot<slot>` and **verify the readback SHA-256 equals the patched image** before rebooting.
 
-Controller LED goes **solid green** and stays. Unplug/replug repeatedly — it connects every time.
+### Confirm the fix at runtime
+Have the user connect the controller with **no** passthrough power, then check (root not required for most of these; use `adb shell` — `su` only if available):
+- `adb shell 'cat /sys/class/tcpc/type_c_port0/caps_info'` → **`local_src_cap` section is now empty** (no source PDOs). This is the proof the patch is live.
+- `adb shell 'dmesg | grep -iE "PD_NO_CONTRACT|source vbus"'` (needs root) → **silent** (no teardown loop). If not rooted, rely on the physical symptom instead.
+- `adb shell 'lsusb | grep 3537'` → controller present as `3537:0108`, and it **stays** (solid green LED).
+- Ask the user to unplug/replug several times; every attempt should connect.
 
-## Reverting
+### Rollback
+`fastboot flash vendor_boot <original-unpatched-vendor_boot.img>` (or `dd` the backup). No other partition is touched.
 
-Flash your saved untouched `vendor_boot` back with `dd` (or `fastboot flash vendor_boot`). No other partition is touched.
+### Notes for the agent
+- Byte offsets differ per firmware build; **always locate by name/pattern** (the provided tools do), never hardcode.
+- Modules/dtb are unsigned on this platform and both patches are value-only, so nothing needs re-signing and module vermagic/CRCs are unchanged.
+- This procedure was developed and verified on a rooted unit via `dd`; the fastboot path is the conventional flow for an unlocked device but validate each step's output as you go rather than assuming.
 
-## Charge-while-playing: not possible on this tablet
+---
 
-The G8 passthrough is **real USB-PD** (9 V/3 A) and, to charge the tablet while it hosts the controller, the single USB-C port must swap from power-*source* to power-*sink* while staying data-*host*. On USB-C the only standard mechanism for that is a **PD power-role swap (PR_SWAP)**, which requires the host to have (a) active source-PD, (b) PR_SWAP firmware, and (c) a bidirectional charge-while-host PMIC path. Budget MediaTek tablets like this one lack (b) and (c) — MediaTek's PD adapter only implements sink-mode PD, and Alldocube's spec lists OTG and charging as separate, non-concurrent features. Patch 1 also removes (a). **No software change delivers charge-while-play on this hardware.** Play untethered; charge between sessions (charging directly into the tablet works normally).
+## FAQ
 
-## Why this is safe-ish
+**Can I charge the tablet while playing, through the controller's passthrough port?**
+No — not on this tablet, and no software change fixes it. Charging while hosting a controller needs a USB-PD *power-role swap* plus bidirectional charge-while-host hardware that budget MediaTek tablets don't have. (This fix also intentionally disables the tablet's PD *source* role, which is what stops the bug.) Charging works normally when you plug a charger **straight into the tablet** with no controller. Practical workflow: **play untethered, charge between sessions.** [Details in the analysis.](docs/analysis.md#charge-while-playing)
 
-- Modules and the DTB are **unsigned** on this build, so patched blobs just load — no re-signing, no AVB fight beyond the already-orange verified-boot state on an unlocked device.
-- Both patches are **value-only** edits (one DTB u32, one ARM64 immediate); module vermagic/CRCs are unchanged, so `CONFIG_MODVERSIONS` is a non-issue.
-- Only `vendor_boot` is modified, and you keep a byte-exact backup + `fastboot`.
+**Will this break charging?**
+No. The patch only touches the *source* power profile (used to power the controller). The *sink* profile (used for charging) is untouched.
 
-## Credits
+**Is my controller broken?**
+Almost certainly not — this affects any non-PD USB-C controller on this tablet. A phone will read the same controller fine.
 
-Diagnosed and patched by reverse-engineering the stock `vendor_boot` (magiskboot + capstone/pyelftools). Not affiliated with Alldocube, GameSir, or MediaTek. Provided as-is; you flash at your own risk.
+## How it works / credits
+Full reverse-engineering writeup, dmesg evidence, and disassembly: **[docs/analysis.md](docs/analysis.md)**. Diagnosed by reverse-engineering the stock `vendor_boot`. Not affiliated with Alldocube, GameSir, or MediaTek. MIT-licensed; provided as-is.

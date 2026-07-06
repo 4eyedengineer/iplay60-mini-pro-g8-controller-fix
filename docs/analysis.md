@@ -79,6 +79,25 @@ actual cure.
 0x4e98: mov w20, #6        ; bytes d4 00 80 52  (MOVZ w20, #6)
 ```
 
+## Charge-while-playing
+
+Why "charge the tablet while it hosts the controller" is unreachable on this hardware, in short:
+
+- A single USB-C port drives VBUS from exactly one side. To charge while hosting, the tablet must
+  become the power **sink** while staying the data **host**. The only standard mid-session mechanism
+  for that on USB-C is a PD **power-role swap (PR_SWAP)**.
+- PR_SWAP requires an active PD contract on both ends. The G8 passthrough *is* real USB-PD (9 V/3 A),
+  so the controller side is fine — but the tablet needs (a) active source-PD, (b) PR_SWAP firmware,
+  and (c) a bidirectional charge-while-host PMIC path.
+- Budget MediaTek (MT6789) platforms lack (b)/(c): `mtk_pd_adapter` implements only sink-mode PD,
+  and the vendor spec lists OTG and charging as separate, non-concurrent features. Patch 1 also
+  removes (a) by design (that's the fix).
+- Empirically: with the fix live, writing `sink` to `/sys/class/typec/port0/power_role` returns
+  error (no PD contract to swap). Confirmed dead end.
+
+Net: no software change delivers charge-while-play on this tablet. Charge directly (charger into the
+tablet, no controller) — that path is unaffected.
+
 ## Verification method (do this before flashing)
 
 1. After repack, **re-unpack the patched `vendor_boot`** into a fresh dir.
