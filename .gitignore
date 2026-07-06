@@ -1,0 +1,8 @@
+# working artifacts / device dumps — never commit these
+*.img
+*.bak
+*.ko
+dtb
+dtb.*
+ko.roundtrip
+*.roundtrip
